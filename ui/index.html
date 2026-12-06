@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小满 · 本地语音伙伴</title>
+<style>
+  :root {
+    --bg: #0b101c; --panel: #121a2b; --line: #23304d;
+    --text: #eaf0fb; --muted: #7f8bab; --accent: #4d7cff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; display: flex; flex-direction: column; align-items: center;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: radial-gradient(1000px 600px at 50% -10%, #17223d 0%, var(--bg) 60%);
+    color: var(--text); overflow: hidden;
+  }
+  .top { padding: 20px 20px 4px; text-align: center; }
+  .top h1 { margin: 0; font-size: 22px; font-weight: 600; }
+  .status { margin-top: 8px; font-size: 14px; color: var(--muted); min-height: 20px; }
+  .stage { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; width: 100%; }
+  #vis { width: 280px; height: 260px; display: block; }
+  #feeling {
+    margin: 4px 0 -12px; font-size: 14px; color: #b8c6e8; min-height: 22px;
+    max-width: 92%; text-align: center; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .transcript {
+    width: min(680px, 92%); max-height: 24vh; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 8px; padding: 0 4px;
+    mask-image: linear-gradient(#000, #000 80%, transparent);
+    display: none; /* 纯声音交流：不显示文字 */
+  }
+  .line { font-size: 14px; line-height: 1.65; }
+  .line .who { color: var(--muted); margin-right: 6px; }
+  .line.you .who { color: #6ea8ff; }
+  .line.me .who { color: #4ade80; }
+  .foot { width: 100%; padding: 16px 20px 22px; display: flex; flex-direction: column; align-items: center; gap: 13px; }
+  .start {
+    border: none; cursor: pointer; border-radius: 999px; padding: 13px 32px;
+    font-size: 16px; color: #fff; background: linear-gradient(135deg, #4d7cff, #7c5cff);
+    box-shadow: 0 8px 28px rgba(77,124,255,.35); transition: transform .08s, filter .2s;
+  }
+  .start:hover { filter: brightness(1.08); }
+  .start:active { transform: scale(.97); }
+  .start.live { background: linear-gradient(135deg, #ff5f6d, #ff9966); box-shadow: 0 8px 28px rgba(255,95,109,.35); }
+  .tools { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+  .tool {
+    font-size: 12px; color: var(--muted); background: var(--panel); border: 1px solid var(--line);
+    padding: 7px 12px; border-radius: 999px; cursor: pointer; user-select: none;
+  }
+  .tool.on { color: #9ecbff; border-color: var(--accent); }
+  .panel {
+    position: fixed; right: 0; top: 0; bottom: 0; width: 320px; background: var(--panel);
+    border-left: 1px solid var(--line); padding: 20px; overflow-y: auto;
+    transform: translateX(100%); transition: transform .25s ease; z-index: 5;
+  }
+  .panel.open { transform: translateX(0); }
+  .panel h3 { margin: 0 0 12px; font-size: 14px; color: var(--muted); }
+  .mem { padding: 7px 0; border-bottom: 1px dashed var(--line); font-size: 13px; color: #c8d2e8; }
+  .mem:last-child { border-bottom: none; }
+  .tag { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: #23304d; color: #aab6cf; margin-right: 5px; }
+  .close { float: right; cursor: pointer; color: var(--muted); border: none; background: none; font-size: 16px; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <h1>小满</h1>
+    <div class="status" id="status">点「开始聊天」，然后直接跟我说话</div>
+  </div>
+
+  <div class="stage">
+    <div id="feeling">我在安静地待着</div>
+    <canvas id="vis"></canvas>
+    <div class="transcript" id="transcript"></div>
+  </div>
+
+  <div class="foot">
+    <button class="start" id="startBtn">开始聊天</button>
+    <div class="tools">
+      <span class="tool" id="enrollBtn">🎙 录入我的声音</span>
+      <span class="tool" id="focusBtn">👤 只听我</span>
+    </div>
+  </div>
+
+<script>
+const $ = id => document.getElementById(id);
+let audioCtx = null, stream = null, proc = null, src = null;
+let running = false, state = 'idle';          // idle | listening | processing | speaking
+let calibrating = false, skipSpeech = false;
+let threshold = 0.02, noiseFloor = 0.002;
+let speech = false, buffer = [], silence = 0, speechLen = 0;
+let pending = [], processing = false;
+let focusOn = false, hasProfile = false;
+let visHist = [];
+
+const CHUNK_MS = 85;
+const PAUSE_MS = 550;          // 停顿多久算一句话结束（更灵敏）
+const MAX_MS = 12000;
+
+function setStatus(t) { $('status').textContent = t; }
+function setFeeling(t) { if (t) $('feeling').textContent = t; }
+
+function addLine(who, text) {
+  const d = document.createElement('div');
+  d.className = 'line ' + who;
+  const w = document.createElement('span');
+  w.className = 'who'; w.textContent = who === 'you' ? '你' : '小满';
+  d.appendChild(w); d.appendChild(document.createTextNode(text));
+  const t = $('transcript');
+  t.appendChild(d);
+  while (t.children.length > 10) t.removeChild(t.firstChild);
+  t.scrollTop = t.scrollHeight;
+  return d;
+}
+
+async function initAudio() {
+  teardownAudio();
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: false }
+  });
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') await audioCtx.resume();
+  src = audioCtx.createMediaStreamSource(stream);
+  proc = audioCtx.createScriptProcessor(4096, 1, 1);
+  proc.onaudioprocess = e => onAudio(e.inputBuffer.getChannelData(0));
+  src.connect(proc);
+  proc.connect(audioCtx.destination);
+}
+
+function teardownAudio() {
+  if (proc) { proc.disconnect(); proc = null; }
+  if (src) { src.disconnect(); src = null; }
+  if (audioCtx) { audioCtx.close().catch(()=>{}); audioCtx = null; }
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+}
+
+function onAudio(chunk) {
+  let sum = 0;
+  for (let i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i];
+  const rms = Math.sqrt(sum / chunk.length);
+  visHist.push(rms);
+  if (visHist.length > 60) visHist.shift();
+
+  if (!running || calibrating) return;
+
+  const effThr = (state === 'speaking') ? threshold * 1.35 : threshold;
+  if (!speech && rms > effThr) {
+    speech = true; buffer = []; silence = 0; speechLen = 0;
+    if (state === 'speaking') {
+      cancelSpeech();
+      skipSpeech = true;
+      state = 'listening';
+    }
+    if (state !== 'processing') setStatus('在听你说…');
+    setFeeling('我在认真听你');
+  }
+  if (speech) {
+    buffer.push(new Float32Array(chunk));
+    speechLen += CHUNK_MS;
+    if (rms < effThr) silence += CHUNK_MS;
+    else silence = 0;
+    if (silence >= PAUSE_MS || speechLen >= MAX_MS) finalize();
+  }
+}
+
+function finalize() {
+  speech = false;
+  const dur = speechLen;
+  const buf = buffer; buffer = [];
+  if (dur < 350) { if (running && state !== 'processing' && state !== 'speaking') setStatus('在听你说…'); return; }
+  pending.push(encodeWAV(buf, audioCtx.sampleRate));
+  drain();
+}
+
+async function drain() {
+  if (processing || !pending.length) return;
+  processing = true;
+  skipSpeech = false;
+  const wav = pending.shift();
+  setStatus('在听…');
+  let meBubble = null;
+  try {
+    const resp = await fetch('/api/stream-audio', {
+      method: 'POST', body: wav, headers: {'Content-Type': 'audio/wav'}
+    });
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let sse = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      sse += dec.decode(value, { stream: true });
+      let i;
+      while ((i = sse.indexOf('\n\n')) >= 0) {
+        const frame = sse.slice(0, i); sse = sse.slice(i + 2);
+        let ev = 'message', data = '';
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('event:')) ev = line.slice(6).trim();
+          else if (line.startsWith('data:')) data += line.slice(5).trim();
+        }
+        if (!data) continue;
+        let p; try { p = JSON.parse(data); } catch (e) { continue; }
+        if (ev === 'text') { addLine('you', p.text); }
+        else if (ev === 'sentence') {
+          if (!meBubble) meBubble = addLine('me', '');
+          meBubble.textContent += p.text;
+          $('transcript').scrollTop = $('transcript').scrollHeight;
+          if (!skipSpeech) enqueueSpeech(p.text);
+        }
+        else if (ev === 'ignored') setStatus('（听到别的声音，已忽略）');
+        else if (ev === 'ear') {
+          if (p.recognized) setStatus('它认出了这个声音');
+          else setStatus('它记住了这个声音，正在学你说话');
+        }
+        else if (ev === 'learning') {
+          setStatus(p.message || '它在学习…');
+          setFeeling('我在学习…');
+        }
+        else if (ev === 'error') setStatus(p.error);
+      }
+    }
+  } catch (e) {
+    setStatus('出错：' + e.message);
+  }
+  processing = false;
+  if (state !== 'speaking') { state = 'listening'; setStatus('在听你说…'); }
+  drain();
+}
+
+let ttsQueue = [], ttsBusy = false, currentAudio = null;
+function enqueueSpeech(text) {
+  ttsQueue.push(text);
+  state = 'speaking';
+  setStatus('说话中…（可以随时打断）');
+  setFeeling('我在说话');
+  pumpSpeech();
+}
+
+async function pumpSpeech() {
+  if (ttsBusy || !ttsQueue.length) return;
+  ttsBusy = true;
+  const text = ttsQueue.shift();
+  try {
+    const resp = await fetch('/api/say-wav?text=' + encodeURIComponent(text));
+    if (!resp.ok) throw new Error('bad');
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    currentAudio = new Audio(objUrl);
+    await new Promise(res => {
+      currentAudio.onended = currentAudio.onerror = () => res();
+      currentAudio.play().catch(() => res());
+    });
+    // 句与句之间留一点呼吸般的停顿
+    await new Promise(res => setTimeout(res, 220));
+    URL.revokeObjectURL(objUrl);
+    currentAudio = null;
+  } catch (e) {
+    fallbackSpeak(text);
+  }
+  ttsBusy = false;
+  if (ttsQueue.length) { pumpSpeech(); return; }
+  if (state === 'speaking') { state = 'listening'; setStatus('在听你说…'); }
+}
+
+function cancelSpeech() {
+  ttsQueue = [];
+  ttsBusy = false;
+  if (currentAudio) {
+    currentAudio.pause();
+    currentAudio.onended = currentAudio.onerror = null;
+    currentAudio = null;
+  }
+}
+
+function fallbackSpeak(text) {
+  if ('speechSynthesis' in window) {
+    const u = new SpeechSynthesisUtterance(text);
+    const v = pickVoice();
+    if (v) u.voice = v;
+    u.lang = v ? v.lang : 'zh-CN';
+    speechSynthesis.speak(u);
+  } else {
+    fetch('/api/say', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({text}) });
+  }
+}
+
+let zhVoice = null;
+function pickVoice() {
+  if (!('speechSynthesis' in window)) return null;
+  const vs = speechSynthesis.getVoices();
+  if (!vs.length) return zhVoice;
+  const prefs = ['Tingting', '婷婷', 'Meijia', 'Sinji', 'Sandy', 'Li-Mu'];
+  for (const p of prefs) {
+    const v = vs.find(v => v.name.includes(p));
+    if (v) { zhVoice = v; return v; }
+  }
+  zhVoice = vs.find(v => v.lang && v.lang.toLowerCase().startsWith('zh')) || null;
+  return zhVoice;
+}
+
+function encodeWAV(chunks, sampleRate) {
+  let len = 0; chunks.forEach(c => len += c.length);
+  const merged = new Float32Array(len);
+  let off = 0; chunks.forEach(c => { merged.set(c, off); off += c.length; });
+  const buf = new ArrayBuffer(44 + len * 2);
+  const v = new DataView(buf);
+  const ws = (o, s) => { for (let i=0;i<s.length;i++) v.setUint8(o+i, s.charCodeAt(i)); };
+  ws(0,'RIFF'); v.setUint32(4, 36 + len*2, true); ws(8,'WAVE');
+  ws(12,'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate*2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  ws(36,'data'); v.setUint32(40, len*2, true);
+  let o = 44;
+  for (let i=0;i<len;i++) {
+    const s = Math.max(-1, Math.min(1, merged[i]));
+    v.setInt16(o, s < 0 ? s*0x8000 : s*0x7FFF, true); o += 2;
+  }
+  return buf;
+}
+
+async function start() {
+  if (running) { stop(); return; }
+  try {
+    await initAudio();
+    running = true;
+    state = 'listening';
+    calibrating = true;
+    $('startBtn').textContent = '结束聊天';
+    $('startBtn').classList.add('live');
+    setStatus('先听一下环境…');
+    const calib = [];
+    await new Promise(res => {
+      const t0 = performance.now();
+      const step = () => {
+        if (!running) return res();
+        calib.push(...visHist.slice());
+        if (performance.now() - t0 < 1400) requestAnimationFrame(step);
+        else res();
+      };
+      requestAnimationFrame(step);
+    });
+    calibrating = false;
+    if (calib.length) {
+      calib.sort((a,b)=>a-b);
+      noiseFloor = calib[Math.floor(calib.length*0.5)];
+      threshold = Math.max(noiseFloor * 3.2, 0.008);
+    }
+    setStatus('我在听，直接说话吧');
+  } catch (e) {
+    setStatus('无法访问麦克风：' + e.message);
+  }
+}
+
+function stop() {
+  running = false; state = 'idle';
+  cancelSpeech();
+  $('startBtn').textContent = '开始聊天';
+  $('startBtn').classList.remove('live');
+  setStatus('已结束');
+  teardownAudio();
+}
+
+async function enroll() {
+  setStatus('请用正常音量随便说 4 秒话…');
+  const wasRunning = running;
+  try {
+    if (!stream) await initAudio();
+    const parts = [];
+    const old = proc.onaudioprocess;
+    proc.onaudioprocess = e => { parts.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
+    await new Promise(res => setTimeout(res, 4000));
+    proc.onaudioprocess = old;
+    const wav = encodeWAV(parts, audioCtx.sampleRate);
+    const d = await (await fetch('/api/enroll', {method:'POST', body: wav, headers:{'Content-Type':'audio/wav'}})).json();
+    hasProfile = !!d.voice_profile;
+    focusOn = !!d.voice_focus;
+    $('focusBtn').classList.toggle('on', focusOn);
+    setStatus(d.error ? ('录入失败：' + d.error) : '已记住你的声音，现在只听你');
+    if (!wasRunning && !running) teardownAudio();
+  } catch (e) { setStatus('录入失败：' + e.message); }
+}
+
+async function toggleFocus() {
+  if (!hasProfile) { setStatus('先点「录入我的声音」'); return; }
+  focusOn = !focusOn;
+  await fetch('/api/voicefocus', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({on: focusOn})});
+  $('focusBtn').classList.toggle('on', focusOn);
+  setStatus(focusOn ? '声纹焦点已开启，只听你' : '声纹焦点已关闭');
+}
+
+async function loadBrain() {
+  try {
+    const d = await (await fetch('/api/brain')).json();
+    focusOn = d.voice_focus; hasProfile = d.voice_profile;
+    $('focusBtn').classList.toggle('on', focusOn);
+    if (!running) {
+      setStatus(hasProfile ? '点「开始聊天」直接跟我说话' : '点「开始聊天」即可；建议先「录入我的声音」，让我只听你');
+    }
+  } catch (e) {}
+}
+
+function escapeHtml(s){return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+const cv = $('vis'), cx = cv.getContext('2d');
+function draw() {
+  const w = cv.width = cv.clientWidth * devicePixelRatio;
+  const h = cv.height = cv.clientHeight * devicePixelRatio;
+  cx.clearRect(0, 0, w, h);
+  const t = performance.now() / 1000;
+  const fx = w / 2, fy = h / 2;
+  const r = Math.min(w, h) * 0.30 * (1 + 0.018 * Math.sin(t * 2.1)); // 呼吸
+  const level = Math.min(1, (visHist[visHist.length - 1] || 0) / Math.max(threshold, 0.02));
+  const speaking = state === 'speaking';
+
+  // 光环：听到声音或说话时更亮
+  const haloR = r * (1.22 + 0.18 * level + (speaking ? 0.08 : 0));
+  const haloColor = speaking ? 'rgba(78,222,128,' : 'rgba(77,124,255,';
+  const g = cx.createRadialGradient(fx, fy, r * 0.8, fx, fy, haloR);
+  g.addColorStop(0, haloColor + '0.28)');
+  g.addColorStop(1, haloColor + '0)');
+  cx.fillStyle = g;
+  cx.beginPath(); cx.arc(fx, fy, haloR, 0, Math.PI * 2); cx.fill();
+
+  // 头
+  cx.fillStyle = '#182138';
+  cx.beginPath(); cx.arc(fx, fy, r, 0, Math.PI * 2); cx.fill();
+  cx.strokeStyle = 'rgba(110,140,220,0.55)';
+  cx.lineWidth = 2;
+  cx.stroke();
+
+  // 眼睛：听到你说话时睁大望向你，偶尔眨眼
+  const blink = ((t % 4.3) < 0.13) ? 1 : 0;
+  const attention = (state === 'listening' && speech) ? 1.25 : 1.0;
+  const eyeY = fy - r * 0.10;
+  const eyeDX = r * 0.38;
+  const eyeW = r * 0.20, eyeH = r * 0.20 * attention * (1 - blink * 0.94);
+  for (const s of [-1, 1]) {
+    const ex = fx + s * eyeDX;
+    cx.fillStyle = '#eaf0fb';
+    cx.beginPath(); cx.ellipse(ex, eyeY, eyeW, eyeH, 0, 0, Math.PI * 2); cx.fill();
+    if (blink < 0.5) {
+      cx.fillStyle = '#0b101c';
+      cx.beginPath(); cx.arc(ex, eyeY + eyeH * 0.10, eyeW * 0.44, 0, Math.PI * 2); cx.fill();
+      cx.fillStyle = 'rgba(255,255,255,0.9)';
+      cx.beginPath(); cx.arc(ex - eyeW * 0.12, eyeY - eyeW * 0.14, eyeW * 0.13, 0, Math.PI * 2); cx.fill();
+    }
+  }
+
+  // 嘴巴：想说话时一张一合，安静时微微带笑
+  const mouthY = fy + r * 0.38;
+  const mouthH = speaking ? r * 0.20 * (0.5 + 0.5 * Math.abs(Math.sin(t * 9)))
+    : (speech ? r * 0.11 : r * 0.05);
+  cx.fillStyle = '#0b101c';
+  cx.beginPath(); cx.ellipse(fx, mouthY, r * 0.15, mouthH, 0, 0, Math.PI * 2); cx.fill();
+  if (!speaking && !speech) {
+    cx.strokeStyle = '#eaf0fb';
+    cx.lineWidth = 2;
+    cx.beginPath(); cx.arc(fx, mouthY - r * 0.04, r * 0.12, 0.15 * Math.PI, 0.85 * Math.PI); cx.stroke();
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+$('startBtn').addEventListener('click', start);
+$('enrollBtn').addEventListener('click', enroll);
+$('focusBtn').addEventListener('click', toggleFocus);
+if ('speechSynthesis' in window) {
+  speechSynthesis.onvoiceschanged = () => { zhVoice = pickVoice(); };
+  zhVoice = pickVoice();
+}
+loadBrain();
+async function refreshFeeling() {
+  if (state === 'speaking' || speech || processing) return;
+  try {
+    const d = await (await fetch('/api/feeling')).json();
+    if (state !== 'speaking' && !speech && !processing) setFeeling(d.feeling);
+  } catch (e) {}
+}
+setInterval(refreshFeeling, 6000);
+refreshFeeling();
+async function checkImpulse() {
+  if (!running || state === 'speaking' || processing) return;
+  try {
+    const d = await (await fetch('/api/impulse')).json();
+    if (d.text && running && state !== 'speaking' && !processing) {
+      setFeeling('我想说点什么…');
+      enqueueSpeech(d.text);
+    }
+  } catch (e) {}
+}
+setInterval(checkImpulse, 25000);
+</script>
+</body>
+</html>
