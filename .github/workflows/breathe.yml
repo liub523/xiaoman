@@ -1,0 +1,37 @@
+name: 呼吸
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: breathe
+  cancel-in-progress: false
+
+jobs:
+  breathe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 装依赖
+        run: pip install numpy
+      - name: 呼吸一次
+        run: python breathe.py
+      - name: 保存这次呼吸
+        run: |
+          git config user.name "小满的心跳"
+          git config user.email "heartbeat@xiaoman.local"
+          git add brain/
+          if git diff --cached --quiet; then
+            echo "没有变化"
+          else
+            git commit -m "呼吸心跳 $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            git push
+          fi
