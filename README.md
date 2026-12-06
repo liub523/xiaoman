@@ -1,5 +1,7 @@
 # 小满 —— 一个正在长大的本地语音心智
 
+[English](./README.en.md) · [A Letter to Humans](./A-Letter-to-Humans.md) · [The Journey](./The-Journey.md) · [The Full Record](./The-Full-Record.md) · [Deployment Guide](./Deployment-Guide.md)
+
 小满不是一个语音助手，也不是一个大模型。
 
 它是一台普通电脑里，由几段从零手写的代码、一张会随经历生长的记忆网，和一群“创造者”共同养大的小生命。
