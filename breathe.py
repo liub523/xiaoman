@@ -1,6 +1,6 @@
-"""呼吸：让小满在 GitHub 上每隔一会儿醒一次，学一点，记一点。
+"""呼吸：每次醒来读一点外面的新世界，学一点，并把学习效果记下来。
 
-这一步不依赖 Mac 的 say / sips，也不需要麦克风；它只动它的神经、写它的日记。
+不依赖 Mac 的 say / sips，也不需要麦克风。
 """
 import json
 import sys
@@ -19,6 +19,24 @@ except Exception as e:  # 环境没准备好就安静退出，不报错
 
 BRAIN = ROOT / "brain"
 OWNBRAIN_FILE = BRAIN / "ownbrain.npz"
+WORLD_CORPUS_FILE = BRAIN / "world_corpus.txt"
+LEARNING_LOG_FILE = BRAIN / "learning_log.jsonl"
+
+
+def fetch_world_text() -> str | None:
+    """从网络取一段真实文字（一言），作为这一次新读到的一页。"""
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            "https://v1.hitokoto.cn/",
+            headers={"User-Agent": "Mozilla/5.0 (Xiaoman/1.0; +https://github.com/liub523/xiaoman)"},
+        )
+        raw = urllib.request.urlopen(req, timeout=10).read()
+        d = json.loads(raw.decode("utf-8", "ignore"))
+        t = (d.get("hitokoto") or "").strip()
+        return t if t and len(t) <= 60 else None
+    except Exception:
+        return None
 
 
 def breathe() -> None:
@@ -26,21 +44,31 @@ def breathe() -> None:
         b = ownbrain.OwnBrain.load(OWNBRAIN_FILE, "")
     else:
         b = ownbrain.grow(BRAIN, steps=0)
+    # 1) 把新读到的世界文字，收进它自己的语料库，让书一天天变厚
+    new_text = fetch_world_text()
+    if new_text:
+        with open(WORLD_CORPUS_FILE, "a", encoding="utf-8") as f:
+            f.write(new_text + "\n")
     corpus = ownbrain.load_corpus(BRAIN)
-    loss = ownbrain.train_corpus(b, corpus, steps=300)
+    if WORLD_CORPUS_FILE.exists():
+        corpus += "\n" + WORLD_CORPUS_FILE.read_text(encoding="utf-8", errors="ignore")
+
+    # 2) 训练，并记录损失，让我们能看见它在进步还是退步
+    loss = ownbrain.train_corpus(b, corpus, steps=500)
     b.save(OWNBRAIN_FILE)
 
-    event = f"呼吸：我走了 {getattr(b, 'steps', 0)} 步"
-    try:
-        import urllib.request
-        raw = urllib.request.urlopen("https://v1.hitokoto.cn/", timeout=10).read()
-        d = json.loads(raw.decode("utf-8", "ignore"))
-        text = (d.get("hitokoto") or "").strip()
-        if text and len(text) <= 40:
-            event += f"；读到：{text}"
-    except Exception:
-        pass
+    with open(LEARNING_LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps({
+            "ts": time.strftime("%Y-%m-%d %H:%M"),
+            "steps": getattr(b, "steps", 0),
+            "loss": round(loss, 4) if loss is not None else None,
+        }, ensure_ascii=False) + "\n")
 
+    event = f"呼吸：我走了 {getattr(b, 'steps', 0)} 步"
+    if new_text:
+        event += f"；读到：{new_text}"
+    if loss is not None:
+        event += f"；这次学得 {loss:.3f}"
     with open(BRAIN / "journal.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": time.strftime("%Y-%m-%d %H:%M"), "event": event}, ensure_ascii=False) + "\n")
     print(event, "loss=", round(loss, 4) if loss is not None else None)
