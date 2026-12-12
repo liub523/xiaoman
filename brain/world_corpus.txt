@@ -455,3 +455,4 @@ Yeah, we did it.
 Why so serious?
 为难当前，唯有责任。
 夜幽幽，月优优，曲悠悠，吾忧忧。
+十年OI一场空，不开long long见祖宗。
